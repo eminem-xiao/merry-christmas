@@ -1,0 +1,1221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Merry Christmas · 3D 圣诞树</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #01030a; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  #stage canvas { display: block; }
+  #vignette { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 45%, transparent 45%, rgba(0, 2, 8, .5) 100%); }
+  /* 开场的黑场幕布:抬起时露出画面,重播时先快速落下 */
+  #curtain { position: fixed; inset: 0; z-index: 3; background: #000; opacity: 1; pointer-events: none;
+    transition: opacity 1.5s ease-out; }
+  #curtain.fast { transition-duration: .45s; }
+  #curtain.lifted { opacity: 0; }
+  #ui { position: fixed; inset: 0; z-index: 4; pointer-events: none; color: #eef8ff; }
+  /* 标题:开场最后浮现,字距从松收到紧 */
+  #title { position: absolute; left: 50%; bottom: 4.5vh; transform: translate(-50%, 18px); text-align: center;
+    white-space: nowrap; opacity: 0;
+    transition: opacity 1.6s ease, transform 1.8s cubic-bezier(.2, .7, .2, 1); }
+  #title h1 { margin: 0; font: 400 clamp(22px, 3.6vw, 46px)/1.15 "Didot", "Bodoni 72", "Playfair Display", Georgia, serif;
+    letter-spacing: .52em; text-shadow: 0 0 16px rgba(140, 210, 255, .8), 0 0 48px rgba(70, 150, 255, .5);
+    transition: letter-spacing 2.4s cubic-bezier(.2, .7, .2, 1); }
+  #title p { margin: 12px 0 0; font: 12px/1.6 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif;
+    letter-spacing: .32em; opacity: .6; }
+  body.intro-done #title { opacity: 1; transform: translate(-50%, 0); }
+  body.intro-done #title h1 { letter-spacing: .16em; }
+  #skip { position: absolute; left: 50%; bottom: 6vh; transform: translateX(-50%); white-space: nowrap;
+    font: 12px/1.6 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; letter-spacing: .3em;
+    opacity: 0; transition: opacity .7s ease; }
+  #skip.show { opacity: .42; }
+  .hint-narrow { display: none; }
+  /* 窄屏(手机竖屏):换成触屏可用的提示,字号和字距也收一收,免得被屏幕边缘切掉 */
+  @media (max-width: 640px) {
+    .hint-wide { display: none; }
+    .hint-narrow { display: inline; }
+    #title { max-width: 94vw; white-space: normal; }
+    #title h1 { font-size: 7vw; letter-spacing: .3em; white-space: nowrap; }
+    body.intro-done #title h1 { letter-spacing: .1em; }
+    #title p { font-size: 11px; letter-spacing: .12em; line-height: 1.9; }
+    #skip { font-size: 11px; letter-spacing: .2em; }
+  }
+  #fallback { position: fixed; inset: 0; z-index: 5; display: none; place-items: center; text-align: center;
+    color: #cfe6ff; font: 14px/1.8 -apple-system, "PingFang SC", sans-serif; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="vignette"></div>
+<div id="curtain"></div>
+<div id="ui">
+  <div id="skip">点击跳过开场</div>
+  <div id="title"><h1>Merry Christmas</h1><p><span class="hint-wide">圣诞快乐 · 拖拽旋转 · 滚轮缩放 · 点击烟花 · R 重播开场</span><span class="hint-narrow">拖拽旋转 · 双指缩放 · 点击烟花</span></p></div>
+</div>
+<div id="fallback">当前浏览器不支持 WebGL，无法显示 3D 场景。<br />请用 Chrome / Safari / Edge 打开。</div>
+
+<script src="vendor/three.min.js"></script>
+<script src="vendor/CopyShader.js"></script>
+<script src="vendor/LuminosityHighPassShader.js"></script>
+<script src="vendor/EffectComposer.js"></script>
+<script src="vendor/RenderPass.js"></script>
+<script src="vendor/ShaderPass.js"></script>
+<script src="vendor/MaskPass.js"></script>
+<script src="vendor/UnrealBloomPass.js"></script>
+<script src="vendor/OrbitControls.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  // 颜色统一按 sRGB 输入 → 线性空间计算 → 色调映射 → sRGB 输出
+  if (THREE.ColorManagement && 'legacyMode' in THREE.ColorManagement) THREE.ColorManagement.legacyMode = false;
+
+  const stage = document.getElementById('stage');
+  const curtain = document.getElementById('curtain');
+  const skipHint = document.getElementById('skip');
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  } catch (err) {
+    stage.style.display = 'none';
+    curtain.style.display = 'none';
+    skipHint.style.display = 'none';
+    document.getElementById('fallback').style.display = 'grid';
+    return;
+  }
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const easeOutCubic = k => 1 - Math.pow(1 - k, 3);
+  const easeInOutCubic = k => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
+  const easeOutBack = k => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); };
+  // 时刻 t 处于时间段 span [起, 止] 内的进度 0~1
+  const prog = (t, span) => clamp((t - span[0]) / (span[1] - span[0]), 0, 1);
+
+  // ---------- 开场时间轴(秒) ----------
+  const INTRO = {
+    sky:    [0.20, 2.00],   // 夜空的蓝光和雪浮现
+    seed:   [0.45, 1.10],   // 树顶的位置先亮起一个小光点
+    camera: [0.25, 3.60],   // 镜头从远处高位推近,边推边环绕
+    grow:   [0.90, 3.30],   // 树自下而上长出来,伸向那个光点
+    orn:    [2.50, 3.70],   // 彩球从下往上依次弹落
+    fairy:  [2.80, 4.10],   // 小彩灯自下而上亮起
+    ribbon: [3.30, 4.40],   // 灯带从树底往上点燃
+    star:   [4.05, 4.75],   // 光点绽放成星星
+    title:  4.70,           // 标题浮现
+    end:    5.40            // 开场结束,镜头交还给用户
+  };
+  // 系统开了"减弱动态效果"就不做镜头运动,直接呈现最终画面
+  const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  const viewW = () => window.innerWidth;
+  const viewH = () => window.innerHeight;
+  const UP = new THREE.Vector3(0, 1, 0);
+  const DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+  const bufW = () => Math.floor(viewW() * DPR);
+  const bufH = () => Math.floor(viewH() * DPR);
+  // 加色混合的发光体(光晕、雪花、火花)不写入 alpha:alpha 通道只记录"实体遮挡",夜空按它合成到树的后面
+  const ADDITIVE_NO_ALPHA = {
+    blending: THREE.CustomBlending, blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneFactor,
+    blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor
+  };
+
+  renderer.setPixelRatio(DPR);
+  renderer.setSize(viewW(), viewH());
+  renderer.setClearColor(0x000000, 0);     // 透明清屏:alpha 通道记下树的覆盖范围,夜空合成在它后面
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.0;
+  renderer.localClippingEnabled = true;    // 开场时用裁剪面让树干和树芯跟着生长线露出来
+  stage.appendChild(renderer.domElement);
+
+  // ---------- 场景 / 相机 ----------
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(42, viewW() / viewH(), 0.1, 400);
+  const TARGET = new THREE.Vector3(0, 3.8, 0);
+  // 取景距离:横屏用 18 刚好;竖屏左右视野很窄,按宽度算需要退多远,否则树小得可怜
+  const camDist = Math.max(18, 9.2 / (2 * Math.tan(THREE.MathUtils.degToRad(21)) * camera.aspect));
+  // 镜头的落点(距离、俯角)和开场时的起点
+  const camEndR = Math.hypot(0.9, camDist);
+  const camEndPhi = Math.acos(0.9 / camEndR);
+  const camStartR = camDist * 1.75;
+  const camStartPhi = camEndPhi - 0.5;
+  camera.position.set(0, TARGET.y + 0.9, camDist);
+  camera.lookAt(TARGET);
+  scene.add(camera);
+
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.target.copy(TARGET);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.06;
+  controls.enablePan = false;
+  controls.minDistance = 7;
+  controls.maxDistance = Math.max(40, camStartR + 6);
+  controls.minPolarAngle = Math.PI * 0.2;
+  controls.maxPolarAngle = Math.PI * 0.56;
+  controls.autoRotate = true;
+  controls.autoRotateSpeed = 0.7;
+  let resumeTimer = 0;
+  controls.addEventListener('start', () => { controls.autoRotate = false; clearTimeout(resumeTimer); });
+  controls.addEventListener('end', () => { resumeTimer = setTimeout(() => { controls.autoRotate = true; }, 3500); });
+
+  // ---------- 灯光 ----------
+  scene.add(new THREE.HemisphereLight(0xa6cbff, 0x04060e, 0.42));
+  // 主光和轮廓光挂在相机上,转到哪个角度树都是亮的
+  const key = new THREE.DirectionalLight(0xf0f7ff, 0.62);
+  key.position.set(6, 7, 6);
+  camera.add(key);
+  const rim = new THREE.DirectionalLight(0x58a8ff, 0.9);
+  rim.position.set(-8, 8, -34);
+  camera.add(rim);
+
+  const twinklers = [];   // 会呼吸闪烁的点光
+  function addPoint(x, y, z, color, intensity, distance) {
+    const l = new THREE.PointLight(color, intensity, distance, 2);
+    l.position.set(x, y, z);
+    l.userData.base = intensity;
+    scene.add(l);
+    twinklers.push(l);
+    return l;
+  }
+  // 树干内部的冷光:由内向外把松针染成蓝白色
+  addPoint(0, 1.3, 0, 0x2f9fe8, 2.4, 7.5);
+  addPoint(0, 2.9, 0, 0x45c0ff, 2.3, 7.0);
+  addPoint(0, 4.5, 0, 0x74d8ff, 2.2, 6.0);
+  addPoint(0, 6.0, 0, 0xb0ecff, 2.0, 5.0);
+  // 两盏暖金光,衬托金色彩球
+  addPoint(-2.4, 1.9, 1.8, 0xffb45a, 1.6, 6.0);
+  addPoint(2.5, 3.6, -1.6, 0xffb45a, 1.5, 6.0);
+
+  // ---------- 画布贴图工具 ----------
+  function canvasTexture(size, draw) {
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    draw(c.getContext('2d'), size);
+    const t = new THREE.CanvasTexture(c);
+    t.encoding = THREE.sRGBEncoding;
+    return t;
+  }
+  function radialTexture(stops, size) {
+    return canvasTexture(size || 256, (g, s) => {
+      const grd = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+      stops.forEach(st => grd.addColorStop(st[0], st[1]));
+      g.fillStyle = grd;
+      g.fillRect(0, 0, s, s);
+    });
+  }
+  // 镜头光晕:逐像素算出几条拉长的光束(用画布渐变画细条纹会有色阶)
+  function flareTexture() {
+    const S = 512;
+    const c = document.createElement('canvas');
+    c.width = c.height = S;
+    const g = c.getContext('2d');
+    const img = g.createImageData(S, S);
+    const d = img.data;
+    const beams = [   // 方向 x, 方向 y, 半长, 粗细
+      [1, 0, 0.49, 0.0062],
+      [0.7071, -0.7071, 0.34, 0.005],
+      [-0.7071, -0.7071, 0.12, 0.003]
+    ];
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const px = (x + 0.5) / S - 0.5, py = (y + 0.5) / S - 0.5;
+        let sum = 0;
+        for (let b = 0; b < beams.length; b++) {
+          const bm = beams[b];
+          const along = px * bm[0] + py * bm[1];
+          const across = -px * bm[1] + py * bm[0];
+          sum += Math.exp(-(across * across) / (bm[3] * bm[3])) * Math.exp(-(along * along) / (bm[2] * bm[2]));
+        }
+        const up = -py;                                   // 竖直光束:向上长,向下短
+        const vLen = up > 0 ? 0.36 : 0.13;
+        sum += Math.exp(-(px * px) / (0.0056 * 0.0056)) * Math.exp(-(up * up) / (vLen * vLen));
+        const r2 = px * px + py * py;
+        sum += Math.exp(-r2 / (0.024 * 0.024)) + 0.3 * Math.exp(-r2 / (0.09 * 0.09));
+        const i = clamp(sum + (Math.random() - 0.5) / 255, 0, 1);   // 带一点抖动
+        const o = (y * S + x) * 4;
+        d[o] = 255 * i * (0.72 + 0.28 * i);
+        d[o + 1] = 255 * i * (0.9 + 0.1 * i);
+        d[o + 2] = 255 * i;
+        d[o + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    const t = new THREE.CanvasTexture(c);
+    t.encoding = THREE.sRGBEncoding;
+    return t;
+  }
+
+  // 流星:尾巴在左、亮头在右的一条细线,越靠近亮头越粗越亮
+  function streakTexture() {
+    const S = 256;
+    const c = document.createElement('canvas');
+    c.width = c.height = S;
+    const g = c.getContext('2d');
+    const img = g.createImageData(S, S);
+    const d = img.data;
+    for (let y = 0; y < S; y++) {
+      for (let x = 0; x < S; x++) {
+        const u = (x + 0.5) / S, v = (y + 0.5) / S - 0.5;
+        const head = u > 0.93 ? Math.pow(1 - (u - 0.93) / 0.07, 1.5) : 1;
+        const along = Math.pow(Math.min(u, 0.93) / 0.93, 2.5) * head;
+        const sigma = 0.006 + 0.016 * u;
+        const i = clamp(along * Math.exp(-(v * v) / (2 * sigma * sigma)) + (Math.random() - 0.5) / 255, 0, 1);
+        const o = (y * S + x) * 4;
+        d[o] = 255 * i * (0.75 + 0.25 * along);
+        d[o + 1] = 255 * i * (0.9 + 0.1 * along);
+        d[o + 2] = 255 * i;
+        d[o + 3] = 255 * i;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    const t = new THREE.CanvasTexture(c);
+    t.encoding = THREE.sRGBEncoding;
+    return t;
+  }
+
+  // 树下的地面光晕
+  const pool = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), new THREE.MeshBasicMaterial({
+    map: radialTexture([[0, 'rgba(70,150,230,0.42)'], [0.4, 'rgba(30,90,180,0.16)'], [1, 'rgba(0,0,0,0)']]),
+    transparent: true, depthWrite: false, ...ADDITIVE_NO_ALPHA
+  }));
+  pool.rotation.x = -Math.PI / 2;
+  pool.position.y = 0.002;
+  scene.add(pool);
+
+  // ---------- 环境反射(给金属彩球用):一个手搭的小暗房 + 几块亮板 ----------
+  (function buildEnvironment() {
+    const env = new THREE.Scene();
+    env.add(new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshBasicMaterial({ color: 0x22344f, side: THREE.BackSide })));
+    const panel = (w, h, rgb, pos, rot) => {
+      const mat = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+      mat.color.setRGB(rgb[0], rgb[1], rgb[2]);
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+      m.position.set(pos[0], pos[1], pos[2]);
+      m.rotation.set(rot[0], rot[1], rot[2]);
+      env.add(m);
+    };
+    panel(10, 10, [4.0, 4.4, 5.0], [0, 9.9, 0], [Math.PI / 2, 0, 0]);       // 顶部冷白
+    panel(7, 4, [4.0, 4.2, 4.6], [-9.9, 3, 2], [0, Math.PI / 2, 0]);        // 左侧白色长条
+    panel(7, 2.2, [1.2, 2.0, 3.4], [9.9, 1, -2], [0, -Math.PI / 2, 0]);     // 右侧蓝色长条
+    panel(6, 2.2, [4.0, 2.8, 1.2], [2, 3, -9.9], [0, 0, 0]);                // 后方暖光
+    panel(6, 2.0, [3.4, 3.2, 3.0], [0, 1, 9.9], [0, Math.PI, 0]);           // 前方暖白
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(env, 0.04).texture;
+    pmrem.dispose();
+  })();
+
+  // ---------- 树的骨架 ----------
+  const CROWN_Y0 = 0.3, CROWN_Y1 = 7.15, CROWN_R = 3.25;
+  const WHORLS = 30;
+  const whorlStep = (CROWN_Y1 - CROWN_Y0) / WHORLS;
+  const envelope = t => CROWN_R * Math.pow(1 - t, 0.92) + 0.1;   // 树冠在高度比例 t 处的半径
+  const TOP_Y = CROWN_Y1 + 0.82;
+
+  const needles = [];   // 松针 {x,y,z, dx,dy,dz, len, c}
+  const anchors = [];   // 树冠外围挂点 [x,y,z,s,...],用来挂彩灯和彩球
+  const C_INNER = new THREE.Color(0x0d2622);
+  const C_MID = new THREE.Color(0x517f7a);
+  const C_OUTER = new THREE.Color(0xf3f9ff);
+  const C_BLUE = new THREE.Color(0xb4daff);
+
+  function addNeedle(x, y, z, dx, dy, dz, len, shade) {
+    // shade: 0 贴近树干的深绿 → 1 枝梢的雪白
+    const k = clamp(shade + rand(-0.2, 0.2), 0, 1);
+    const c = new THREE.Color();
+    if (k < 0.5) c.copy(C_INNER).lerp(C_MID, k * 2); else c.copy(C_MID).lerp(C_OUTER, (k - 0.5) * 2);
+    if (Math.random() < 0.14) c.lerp(C_BLUE, 0.55);
+    const inv = 1 / Math.hypot(dx, dy, dz);
+    needles.push({ x, y, z, dx: dx * inv, dy: dy * inv, dz: dz * inv, len, c });
+  }
+
+  // 沿一根枝条铺松针:起点 (ox,oy,oz),方位角 az,长度 L
+  function spray(ox, oy, oz, az, L, s0, level, h) {
+    const dx = Math.cos(az), dz = Math.sin(az);
+    const px = -dz, pz = dx;
+    const n = Math.max(2, Math.floor(L / (level ? 0.034 : 0.03)));
+    for (let i = 1; i <= n; i++) {
+      const s = i / n;                               // 0 枝条根部 → 1 枝条末梢
+      const shade = Math.min(1, s0 + (1 - s0) * s + 0.28 * h);   // 越靠近树尖,内侧也越白
+      const reach = L * s;
+      const bx = ox + dx * reach, bz = oz + dz * reach;
+      const by = oy + L * (0.1 * s - 0.22 * s * s);  // 先平伸,末梢微微下垂
+      const len = (0.25 - 0.1 * h) * (1 - 0.42 * s) * (level ? 0.82 : 1);
+      const fwd = 0.42 + 0.55 * s;                   // 越靠末梢越朝前
+      for (let sd = -1; sd <= 1; sd += 2) {
+        addNeedle(bx + px * sd * 0.015, by, bz + pz * sd * 0.015,
+          dx * fwd + px * sd, rand(-0.1, 0.42), dz * fwd + pz * sd, len * rand(0.8, 1.15), shade);
+      }
+      if (Math.random() < 0.55) {
+        addNeedle(bx, by + 0.01, bz,
+          dx * 0.7 + px * rand(-0.4, 0.4), rand(0.5, 0.95), dz * 0.7 + pz * rand(-0.4, 0.4), len * rand(0.7, 1), shade);
+      }
+      if (s > 0.7 && Math.random() < 0.3) anchors.push(bx, by - 0.06, bz, s);
+    }
+  }
+
+  function branch(ox, oy, oz, az, L, h) {
+    spray(ox, oy, oz, az, L, 0, 0, h);
+    const dx = Math.cos(az), dz = Math.sin(az);
+    const count = Math.floor(L / 0.26);
+    for (let j = 0; j < count; j++) {                // 两侧交替长出小侧枝
+      const s = 0.2 + 0.7 * (j + rand(0.15, 0.85)) / count;
+      const sd = j % 2 === 0 ? 1 : -1;
+      const bl = L * 0.36 * (1 - 0.45 * s) * rand(0.8, 1.15);
+      spray(ox + dx * L * s, oy + L * (0.1 * s - 0.22 * s * s), oz + dz * L * s, az + sd * rand(0.9, 1.25), bl, s, 1, h);
+    }
+  }
+
+  for (let w = 0; w < WHORLS; w++) {                 // 一轮一轮的轮生枝
+    const t = (w + 0.5) / WHORLS;
+    const y = CROWN_Y0 + t * (CROWN_Y1 - CROWN_Y0);
+    const envR = envelope(t);
+    const n = Math.max(4, Math.round(11 * (1 - t) + 3));
+    const a0 = w * 2.39996 + rand(-0.2, 0.2);
+    for (let b = 0; b < n; b++) {
+      const az = a0 + (b / n) * Math.PI * 2 + rand(-0.12, 0.12);
+      branch(Math.cos(az) * 0.14, y + rand(-0.06, 0.06), Math.sin(az) * 0.14, az, envR * rand(0.9, 1.05), t);
+    }
+  }
+  for (let i = 0; i < 1500; i++) {                   // 树顶的顶枝
+    const s = Math.random();
+    const a = Math.random() * Math.PI * 2;
+    addNeedle(Math.cos(a) * 0.05, CROWN_Y1 - 0.35 + s * 1.15, Math.sin(a) * 0.05,
+      Math.cos(a) * 0.75, 0.65, Math.sin(a) * 0.75, 0.2 * (1 - 0.75 * s) * rand(0.8, 1.2), 0.75 + 0.25 * s);
+  }
+
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), s3 = new THREE.Vector3(), p3 = new THREE.Vector3(), d3 = new THREE.Vector3();
+
+  // 松针:一根根细锥体,全部塞进一个 InstancedMesh
+  const needleGeo = new THREE.ConeGeometry(0.014, 1, 4, 1, true);
+  needleGeo.translate(0, 0.5, 0);
+  const needleMat = new THREE.MeshStandardMaterial({ roughness: 0.5, metalness: 0, flatShading: true, envMapIntensity: 0.12 });
+  // 开场时树自下而上生长:生长线以上的松针缩成零,刚冒头的松针自带冷光,生长线就是一圈发亮的霜边。
+  // 放在着色器里做,13 万根松针每帧改矩阵可吃不消
+  const growUniform = { value: 0 };
+  needleMat.onBeforeCompile = shader => {
+    shader.uniforms.uGrow = growUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uGrow;\nvarying float vGrown;')
+      .replace('#include <begin_vertex>', [
+        '#include <begin_vertex>',
+        'vec4 growAt = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);',                   // 这根松针的根部
+        'float growJitter = fract(sin(dot(growAt.xz, vec2(12.9898, 78.233))) * 43758.5453);',
+        // 离树干越远的松针略微晚一点,枝条像从里往外伸;生长线附近有一条参差的过渡带。
+        // 内外层的时间差要小:差大了内层深色松针先长满,生长线上方会显成一截黑的
+        'vGrown = 1.0 - smoothstep(uGrow - 0.85, uGrow, growAt.y + length(growAt.xz) * 0.07 - growJitter * 0.5);',
+        'transformed *= vGrown;',
+      ].join('\n'));
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vGrown;')
+      .replace('#include <emissivemap_fragment>', [
+        '#include <emissivemap_fragment>',
+        'totalEmissiveRadiance += vec3(0.55, 0.85, 1.0) * (1.0 - vGrown) * 1.9;',    // 长满以后这一项归零
+      ].join('\n'));
+  };
+  const needleMesh = new THREE.InstancedMesh(needleGeo, needleMat, needles.length);
+  needles.forEach((n, i) => {
+    d3.set(n.dx, n.dy, n.dz);
+    q.setFromUnitVectors(UP, d3);
+    p3.set(n.x, n.y, n.z);
+    s3.set(1, n.len, 1);
+    m4.compose(p3, q, s3);
+    needleMesh.setMatrixAt(i, m4);
+    needleMesh.setColorAt(i, n.c);
+  });
+  needleMesh.instanceMatrix.needsUpdate = true;
+  needleMesh.frustumCulled = false;
+  scene.add(needleMesh);
+  needles.length = 0;                  // 矩阵和颜色已上传,释放临时数据
+
+  // 生长线:只保留它以下的树芯和树干
+  const growPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), -1);
+
+  // 树心:一层深绿的"内芯",让树冠看起来是密实的
+  (function buildCore() {
+    const NY = 84, NA = 80;
+    const pos = [], idx = [];
+    for (let iy = 0; iy <= NY; iy++) {
+      const t = iy / NY;
+      const y = CROWN_Y0 - 0.02 + t * (CROWN_Y1 - CROWN_Y0 + 0.55);
+      const tier = 0.5 + 0.5 * Math.cos(((y - CROWN_Y0) / whorlStep - 0.5) * Math.PI * 2);   // 有枝的那一圈更宽
+      for (let ia = 0; ia <= NA; ia++) {
+        const a = (ia / NA) * Math.PI * 2;
+        const noise = 1 + 0.08 * Math.sin(a * 7 + y * 3.1) + 0.05 * Math.sin(a * 13 - y * 5.3);
+        const r = iy === 0 ? 0.001 : envelope(t) * (0.6 + 0.27 * tier) * noise;
+        pos.push(Math.cos(a) * r, y, Math.sin(a) * r);
+      }
+    }
+    for (let iy = 0; iy < NY; iy++) {
+      for (let ia = 0; ia < NA; ia++) {
+        const a = iy * (NA + 1) + ia, b = a + NA + 1;
+        idx.push(a, b, a + 1, b, b + 1, a + 1);
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    g.setIndex(idx);
+    g.computeVertexNormals();
+    scene.add(new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+      color: 0x0a1c19, roughness: 1, metalness: 0, side: THREE.DoubleSide, envMapIntensity: 0.05, clippingPlanes: [growPlane]
+    })));
+  })();
+
+  // 树干
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.13, 0.26, TOP_Y - 0.4, 12),
+    new THREE.MeshStandardMaterial({ color: 0x2b1a12, roughness: 0.95, envMapIntensity: 0.1, clippingPlanes: [growPlane] })
+  );
+  trunk.position.y = (TOP_Y - 0.4) / 2;
+  scene.add(trunk);
+
+  // 从挂点里挑一批彼此隔开的点
+  function pickSpread(minShade, count, minDist) {
+    const idx = [];
+    for (let i = 0; i < anchors.length / 4; i++) if (anchors[i * 4 + 3] >= minShade) idx.push(i);
+    for (let i = idx.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+    }
+    const out = [];
+    outer: for (let k = 0; k < idx.length; k++) {
+      const i = idx[k] * 4;
+      for (let o = 0; o < out.length; o++) {
+        const p = out[o];
+        if ((p.x - anchors[i]) ** 2 + (p.y - anchors[i + 1]) ** 2 + (p.z - anchors[i + 2]) ** 2 < minDist * minDist) continue outer;
+      }
+      out.push({ x: anchors[i], y: anchors[i + 1], z: anchors[i + 2] });
+      if (out.length >= count) break;
+    }
+    return out;
+  }
+
+  // 彩球:金色 / 冰蓝 / 珍珠白,漆面质感。开场时从下往上依次弹出
+  const ornPts = pickSpread(0.5, 46, 0.8);
+  const orn = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 36, 24),
+    new THREE.MeshPhysicalMaterial({ metalness: 0.6, roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.04, envMapIntensity: 1.3 }), ornPts.length);
+  const ornData = ornPts.map(p => {
+    const r = rand(0.19, 0.28);
+    return {
+      x: p.x, y: p.y - r * 0.9, z: p.z, r,
+      at: INTRO.orn[0] + (INTRO.orn[1] - INTRO.orn[0]) * clamp(p.y / TOP_Y, 0, 1) + rand(0, 0.2)   // 越低的越先出现
+    };
+  });
+  ornData.forEach((o, i) => {
+    const roll = Math.random();
+    orn.setColorAt(i, new THREE.Color(roll < 0.5 ? 0xffb320 : roll < 0.84 ? 0x8fd8ff : 0xf2f5ff));
+  });
+  orn.frustumCulled = false;
+  scene.add(orn);
+  function updateOrnaments(t) {
+    for (let i = 0; i < ornData.length; i++) {
+      const o = ornData[i];
+      const p = prog(t, [o.at, o.at + 0.55]);
+      // 带一点回弹地放大,同时从略高处落到位
+      p3.set(o.x, o.y + (1 - easeOutCubic(p)) * 0.3, o.z);
+      s3.setScalar(Math.max(0.0001, o.r * easeOutBack(p)));
+      m4.compose(p3, q.identity(), s3);
+      orn.setMatrixAt(i, m4);
+    }
+    orn.instanceMatrix.needsUpdate = true;
+  }
+
+  // 满树的小彩灯:每颗按自己的节奏呼吸 / 爆闪,开场时自下而上亮起
+  const FAIRY_PALETTE = [0xffffff, 0xffffff, 0xbfeaff, 0x7fd4ff, 0xffe2a8];
+  const fairyPts = pickSpread(0.3, 560, 0.2);
+  const fairyN = fairyPts.length;
+  const fairyMat = new THREE.MeshBasicMaterial({ toneMapped: false, transparent: true, depthWrite: false });
+  fairyMat.onBeforeCompile = shader => {
+    // 暗下去的灯变透明,而不是在白松针上留下黑点
+    shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', [
+      '#include <color_fragment>',
+      'diffuseColor.a *= smoothstep(0.0, 0.18, max(diffuseColor.r, max(diffuseColor.g, diffuseColor.b)));',
+    ].join('\n'));
+  };
+  const fairy = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 8, 6), fairyMat, fairyN);
+  const fairyCol = new Float32Array(fairyN * 3), fairyPhase = new Float32Array(fairyN), fairySpeed = new Float32Array(fairyN), fairyMode = new Uint8Array(fairyN);
+  const fairyAt = new Float32Array(fairyN), fairyOn = new Float32Array(fairyN), fairyPop = new Float32Array(fairyN);
+  fairyPts.forEach((p, i) => {
+    const rad = Math.hypot(p.x, p.z) || 1;
+    p3.set(p.x + (p.x / rad) * 0.12, p.y + 0.06, p.z + (p.z / rad) * 0.12);
+    s3.setScalar(rand(0.04, 0.072));
+    m4.compose(p3, q.identity(), s3);
+    fairy.setMatrixAt(i, m4);
+    const c = new THREE.Color(FAIRY_PALETTE[Math.floor(Math.random() * FAIRY_PALETTE.length)]);
+    fairyCol[i * 3] = c.r; fairyCol[i * 3 + 1] = c.g; fairyCol[i * 3 + 2] = c.b;
+    fairyPhase[i] = rand(0, Math.PI * 2);
+    fairySpeed[i] = rand(0.7, 2.3);
+    fairyMode[i] = Math.random() < 0.45 ? 1 : 0;
+    fairyAt[i] = INTRO.fairy[0] + (INTRO.fairy[1] - INTRO.fairy[0]) * clamp(p.y / TOP_Y, 0, 1) + rand(0, 0.3);   // 越低的越先亮
+    fairyOn[i] = 1;
+    fairy.setColorAt(i, c);
+  });
+  fairy.instanceMatrix.needsUpdate = true;
+  fairy.frustumCulled = false;
+  scene.add(fairy);
+
+  // 螺旋灯带:贴着树冠绕上去的发光管,由一颗颗小灯珠串成,光团沿着它往上流
+  const ribbonPts = [];
+  const TURNS = 3.1, STEPS = 700;
+  for (let i = 0; i <= STEPS; i++) {
+    const u = i / STEPS;
+    const t = 0.04 + u * 0.86;
+    const a = u * TURNS * Math.PI * 2;
+    const r = envelope(t) + 0.06 + Math.sin(u * 60) * 0.04;
+    ribbonPts.push(new THREE.Vector3(Math.cos(a) * r, CROWN_Y0 + t * (CROWN_Y1 - CROWN_Y0) + Math.sin(u * 23) * 0.07, Math.sin(a) * r));
+  }
+  const ribbonMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 }, uIgnite: { value: 0 },      // uIgnite:开场时灯带已经点燃到全长的哪个位置
+      uColorA: { value: new THREE.Color(0xe6faff) }, uColorB: { value: new THREE.Color(0xffffff) }
+    },
+    vertexShader: [
+      'varying vec2 vUv;',
+      'varying float vCore;',
+      'void main() {',
+      '  vUv = uv;',
+      '  vec4 mv = modelViewMatrix * vec4(position, 1.0);',
+      '  vCore = abs(dot(normalize(normalMatrix * normal), normalize(-mv.xyz)));',
+      '  gl_Position = projectionMatrix * mv;',
+      '}'
+    ].join('\n'),
+    fragmentShader: [
+      'uniform float uTime;',
+      'uniform float uIgnite;',
+      'uniform vec3 uColorA;',
+      'uniform vec3 uColorB;',
+      'varying vec2 vUv;',
+      'varying float vCore;',
+      'float hash(float n) { return fract(sin(n * 12.9898) * 43758.5453); }',
+      'void main() {',
+      '  float u = vUv.x;',
+      '  float started = step(0.0005, uIgnite);',                                 // 还没开始点燃:整条不画
+      '  float lit = (1.0 - smoothstep(uIgnite - 0.02, uIgnite + 0.005, u)) * started;',   // 点亮到哪一段
+      '  float head = exp(-pow((u - uIgnite) * 70.0, 2.0)) * step(uIgnite, 0.999) * started;',   // 正在点燃处的一团亮光
+      '  if (lit + head < 0.004) discard;',
+      '  float k = u * 420.0;',                                                 // 第几颗灯珠
+      '  float id = floor(k);',
+      '  float beads = pow(0.5 + 0.5 * cos(k * 6.2831853), 2.0);',                   // 灯珠的断面
+      '  float flick = 0.55 + 0.45 * sin(uTime * (1.5 + hash(id) * 3.0) + hash(id + 0.5) * 6.2831853);',
+      '  float flow1 = pow(0.5 + 0.5 * sin(u * 28.0 - uTime * 2.2), 6.0);',         // 自下而上的光团
+      '  float flow2 = pow(0.5 + 0.5 * sin(u * 11.0 + uTime * 1.3 + 2.0), 8.0);',
+      '  float core = 0.3 + 0.7 * pow(vCore, 0.6);',                                // 管子中间亮,边缘柔下去
+      '  float energy = ((0.8 + 0.6 * beads * flick + 1.3 * flow1 + 0.9 * flow2) * lit + head * 4.0) * core;',
+      '  vec3 col = mix(uColorA, uColorB, clamp(flow1 + flow2 + 0.4 * beads + head, 0.0, 1.0));',
+      '  gl_FragColor = vec4(col * min(energy, 2.0), 1.0);',
+      '}'
+    ].join('\n')
+  });
+  scene.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ribbonPts), 2600, 0.1, 10, false), ribbonMat));
+
+  // ---------- 树顶的星星 ----------
+  function starGeometry(outerR, innerR) {
+    const shape = new THREE.Shape();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = Math.PI / 2 + (i / 10) * Math.PI * 2;
+      if (i === 0) shape.moveTo(Math.cos(a) * r, Math.sin(a) * r); else shape.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    shape.closePath();
+    const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.12, bevelEnabled: true, bevelThickness: 0.05, bevelSize: 0.05, bevelSegments: 4, curveSegments: 4 });
+    geo.center();
+    return geo;
+  }
+  const starMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x9fdcff, emissiveIntensity: 1.2, roughness: 0.35, metalness: 0.1 });
+  const star = new THREE.Mesh(starGeometry(0.5, 0.21), starMat);
+  star.position.set(0, TOP_Y + 0.5, 0);
+  scene.add(star);
+
+  const starGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: radialTexture([[0, 'rgba(255,255,255,0.9)'], [0.14, 'rgba(205,238,255,0.55)'], [0.34, 'rgba(96,190,255,0.2)'], [0.65, 'rgba(40,120,255,0.05)'], [1, 'rgba(0,0,0,0)']]),
+    ...ADDITIVE_NO_ALPHA, depthWrite: false, depthTest: false, transparent: true
+  }));
+  starGlow.position.copy(star.position);
+  starGlow.scale.set(3, 3, 1);
+  starGlow.renderOrder = 20;
+  scene.add(starGlow);
+
+  const flareMat = new THREE.SpriteMaterial({ map: flareTexture(), ...ADDITIVE_NO_ALPHA, depthWrite: false, depthTest: false, transparent: true });
+  const starFlare = new THREE.Sprite(flareMat);
+  starFlare.position.copy(star.position);
+  starFlare.scale.set(10.5, 10.5, 1);
+  starFlare.renderOrder = 21;
+  scene.add(starFlare);
+
+  // ---------- 雪花:两层,远处的小碎雪 + 近处虚化的大雪片 ----------
+  const SNOW_H = 18;
+  const SNOW_VERT = [
+    'attribute float aSize;',
+    'attribute float aSpeed;',
+    'attribute float aPhase;',
+    'uniform float uTime;',
+    'uniform float uScale;',
+    'varying float vAlpha;',
+    'void main() {',
+    '  vec3 p = position;',
+    '  p.y = mod(p.y - uTime * aSpeed, 18.0) - 2.0;',
+    '  p.x += sin(uTime * 0.45 + aPhase) * 0.9;',
+    '  p.z += cos(uTime * 0.37 + aPhase * 1.7) * 0.9;',
+    '  vec4 mv = modelViewMatrix * vec4(p, 1.0);',
+    '  gl_PointSize = aSize * uScale / max(0.1, -mv.z);',
+    '  gl_Position = projectionMatrix * mv;',
+    '  vAlpha = 0.55 + 0.45 * sin(uTime * 1.3 + aPhase * 5.0);',
+    '}'
+  ].join('\n');
+  const SNOW_FRAG = [
+    'uniform vec3 uColor;',
+    'uniform float uOpacity;',
+    'uniform float uSoft;',
+    'varying float vAlpha;',
+    'void main() {',
+    '  float d = length(gl_PointCoord - vec2(0.5)) * 2.0;',
+    '  float a = pow(clamp(1.0 - d, 0.0, 1.0), uSoft);',
+    '  gl_FragColor = vec4(uColor, a * vAlpha * uOpacity);',
+    '}'
+  ].join('\n');
+  function makeSnow(count, area, sizeMin, sizeMax, speedMin, speedMax, soft, opacity) {
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(count * 3), size = new Float32Array(count), speed = new Float32Array(count), phase = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = rand(-area, area); pos[i * 3 + 1] = rand(0, SNOW_H); pos[i * 3 + 2] = rand(-area, area);
+      size[i] = rand(sizeMin, sizeMax); speed[i] = rand(speedMin, speedMax); phase[i] = rand(0, Math.PI * 2);
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+    geo.setAttribute('aSpeed', new THREE.BufferAttribute(speed, 1));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(phase, 1));
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 }, uScale: { value: 1 }, uSoft: { value: soft }, uOpacity: { value: opacity },
+        uColor: { value: new THREE.Color(0xdcecff) }
+      },
+      vertexShader: SNOW_VERT, fragmentShader: SNOW_FRAG,
+      transparent: true, depthWrite: false, ...ADDITIVE_NO_ALPHA
+    });
+    mat.userData.base = opacity;       // 开场时按时间轴淡入,淡满后回到这个值
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    scene.add(pts);
+    return mat;
+  }
+  const snowFar = makeSnow(2400, 16, 0.018, 0.05, 0.5, 1.3, 1.2, 0.85);
+  const snowNear = makeSnow(190, 12, 0.1, 0.3, 1.0, 2.0, 2.6, 0.3);
+
+  // ---------- 火花粒子池:点击烟花、星星绽放、树生长时升起的光尘共用 ----------
+  const SPARK_N = 900;
+  const sparkState = new Float32Array(SPARK_N * 8);   // 每颗粒子 vx,vy,vz,life,maxLife,r,g,b
+  const sparkPos = new Float32Array(SPARK_N * 3), sparkCol = new Float32Array(SPARK_N * 3);
+  const sparkSize = new Float32Array(SPARK_N), sparkAlpha = new Float32Array(SPARK_N);
+  const sparkGeo = new THREE.BufferGeometry();
+  sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3).setUsage(THREE.DynamicDrawUsage));
+  sparkGeo.setAttribute('aColor', new THREE.BufferAttribute(sparkCol, 3).setUsage(THREE.DynamicDrawUsage));
+  sparkGeo.setAttribute('aSize', new THREE.BufferAttribute(sparkSize, 1).setUsage(THREE.DynamicDrawUsage));
+  sparkGeo.setAttribute('aAlpha', new THREE.BufferAttribute(sparkAlpha, 1).setUsage(THREE.DynamicDrawUsage));
+  const sparks = new THREE.Points(sparkGeo, new THREE.ShaderMaterial({
+    uniforms: { uScale: { value: 1 } },
+    vertexShader: [
+      'attribute float aSize;',
+      'attribute float aAlpha;',
+      'attribute vec3 aColor;',
+      'uniform float uScale;',
+      'varying vec3 vColor;',
+      'varying float vAlpha;',
+      'void main() {',
+      '  vec4 mv = modelViewMatrix * vec4(position, 1.0);',
+      '  gl_PointSize = aSize * uScale / max(0.1, -mv.z);',
+      '  gl_Position = projectionMatrix * mv;',
+      '  vColor = aColor;',
+      '  vAlpha = aAlpha;',
+      '}'
+    ].join('\n'),
+    fragmentShader: [
+      'varying vec3 vColor;',
+      'varying float vAlpha;',
+      'void main() {',
+      '  float k = clamp(1.0 - length(gl_PointCoord - vec2(0.5)) * 2.0, 0.0, 1.0);',
+      '  vec3 col = mix(vColor, vec3(1.0), pow(k, 6.0) * 0.8) * 1.6;',
+      '  gl_FragColor = vec4(col * vAlpha, pow(k, 1.6));',
+      '}'
+    ].join('\n'),
+    transparent: true, depthWrite: false, depthTest: false, ...ADDITIVE_NO_ALPHA
+  }));
+  sparks.frustumCulled = false;
+  sparks.renderOrder = 30;          // 火花是光,始终画在树的前面
+  scene.add(sparks);
+
+  // 闪光:星星绽放或烟花炸开时的一亮
+  const flashMat = new THREE.SpriteMaterial({
+    map: radialTexture([[0, 'rgba(255,255,255,1)'], [0.25, 'rgba(200,236,255,0.7)'], [1, 'rgba(120,190,255,0)']]),
+    transparent: true, depthWrite: false, depthTest: false, ...ADDITIVE_NO_ALPHA
+  });
+  const flash = new THREE.Sprite(flashMat);
+  flash.visible = false;
+  flash.renderOrder = 31;
+  scene.add(flash);
+  let flashT = 1, flashBase = 1;
+  function popFlash(x, y, z, size) {
+    flash.position.set(x, y, z);
+    flashT = 0;
+    flashBase = size;
+    flash.visible = true;
+  }
+
+  const SPARK_PALETTES = [
+    [0xffd27a, 0xffb347, 0xfff2c8],
+    [0x9fe8ff, 0x5ec8ff, 0xffffff],
+    [0xd9c8ff, 0xb39dff, 0xffffff]
+  ].map(list => list.map(hex => new THREE.Color(hex)));
+  const DUST_PALETTE = [0xbfeaff, 0xffffff, 0xffe2a8, 0x7fd4ff].map(hex => new THREE.Color(hex));
+  let sparkCursor = 0;
+  function spawnSpark(x, y, z, vx, vy, vz, life, c, size) {
+    const i = sparkCursor;
+    sparkCursor = (sparkCursor + 1) % SPARK_N;
+    sparkPos[i * 3] = x; sparkPos[i * 3 + 1] = y; sparkPos[i * 3 + 2] = z;
+    sparkState[i * 8] = vx;
+    sparkState[i * 8 + 1] = vy;
+    sparkState[i * 8 + 2] = vz;
+    sparkState[i * 8 + 3] = sparkState[i * 8 + 4] = life;
+    sparkCol[i * 3] = c.r; sparkCol[i * 3 + 1] = c.g; sparkCol[i * 3 + 2] = c.b;
+    sparkSize[i] = size;
+    return i;
+  }
+  function burst(x, y, z, count, power) {
+    const pal = SPARK_PALETTES[Math.floor(Math.random() * SPARK_PALETTES.length)];
+    for (let k = 0; k < count; k++) {
+      const u = rand(-1, 1), th = rand(0, Math.PI * 2), rr = Math.sqrt(1 - u * u);
+      const speed = rand(0.5, 1) * power;
+      spawnSpark(x, y, z, rr * Math.cos(th) * speed, u * speed + power * 0.25, rr * Math.sin(th) * speed,
+        rand(1.1, 2.0), pal[Math.floor(Math.random() * pal.length)], rand(0.12, 0.24));
+    }
+    sparkGeo.attributes.aColor.needsUpdate = true;
+    sparkGeo.attributes.aSize.needsUpdate = true;
+  }
+  function updateSparks(dt) {
+    const drag = Math.exp(-1.5 * dt);
+    for (let i = 0; i < SPARK_N; i++) {
+      const s = i * 8;
+      if (sparkState[s + 3] <= 0) { sparkAlpha[i] = 0; continue; }
+      sparkState[s + 3] -= dt;
+      sparkState[s] *= drag;
+      sparkState[s + 1] = sparkState[s + 1] * drag - 2.6 * dt;
+      sparkState[s + 2] *= drag;
+      sparkPos[i * 3] += sparkState[s] * dt;
+      sparkPos[i * 3 + 1] += sparkState[s + 1] * dt;
+      sparkPos[i * 3 + 2] += sparkState[s + 2] * dt;
+      const life = Math.max(0, sparkState[s + 3] / sparkState[s + 4]);
+      sparkAlpha[i] = life * life;
+    }
+    sparkGeo.attributes.position.needsUpdate = true;
+    sparkGeo.attributes.aAlpha.needsUpdate = true;
+  }
+  function clearSparks() {
+    for (let i = 0; i < SPARK_N; i++) sparkState[i * 8 + 3] = 0;
+  }
+  // 树生长时,生长线附近升起细细的光尘
+  let dustAcc = 0;
+  function emitGrowDust(dt, frontierY) {
+    dustAcc += dt * 110;
+    for (; dustAcc >= 1; dustAcc--) {
+      for (let tries = 0; tries < 8; tries++) {            // 在生长线附近找一个挂点
+        const i = Math.floor(Math.random() * anchors.length / 4) * 4;
+        if (Math.abs(anchors[i + 1] - frontierY) > 0.5) continue;
+        spawnSpark(anchors[i], anchors[i + 1], anchors[i + 2], rand(-0.25, 0.25), rand(0.4, 1.0), rand(-0.25, 0.25),
+          rand(0.9, 1.6), DUST_PALETTE[Math.floor(Math.random() * DUST_PALETTE.length)], rand(0.10, 0.18));
+        break;
+      }
+    }
+    sparkGeo.attributes.aColor.needsUpdate = true;
+    sparkGeo.attributes.aSize.needsUpdate = true;
+  }
+
+  // ---------- 输入 ----------
+  // 点击(而不是拖拽)时,在点到的地方炸开一簇;开场途中按下则是跳过开场
+  const raycaster = new THREE.Raycaster();
+  const proxyProfile = [];
+  for (let i = 0; i <= 24; i++) {
+    const t = i / 24;
+    proxyProfile.push(new THREE.Vector2(Math.max(0.01, envelope(t)), CROWN_Y0 + t * (TOP_Y - CROWN_Y0)));
+  }
+  const proxy = new THREE.Mesh(new THREE.LatheGeometry(proxyProfile, 48), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+  proxy.visible = false;
+  scene.add(proxy);
+  let downX = 0, downY = 0, downT = 0, downSkipped = false;
+  renderer.domElement.addEventListener('pointerdown', e => {
+    downX = e.clientX; downY = e.clientY; downT = performance.now();
+    downSkipped = introActive;
+    skipIntro();
+  });
+  renderer.domElement.addEventListener('pointerup', e => {
+    if (downSkipped) { downSkipped = false; return; }       // 跳过开场的这一下不放烟花
+    if (performance.now() - downT > 350) return;
+    if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
+    raycaster.setFromCamera(new THREE.Vector2((e.clientX / viewW()) * 2 - 1, -(e.clientY / viewH()) * 2 + 1), camera);
+    // 落点往镜头方向挪一点,让火花从树枝前面炸开,而不是闷在树里面
+    const hit = raycaster.intersectObject(proxy)[0];
+    const p = new THREE.Vector3();
+    if (hit) p.copy(hit.point).addScaledVector(raycaster.ray.direction, -0.5);
+    else raycaster.ray.closestPointToPoint(TARGET, p);
+    burst(p.x, p.y, p.z, 220, 5.2);
+    popFlash(p.x, p.y, p.z, 4.4);
+  });
+  renderer.domElement.addEventListener('wheel', () => skipIntro(), { passive: true });
+  window.addEventListener('keydown', e => { if (e.key === 'r' || e.key === 'R') replayIntro(); });
+
+  // ---------- 后期处理 ----------
+  // 场景 → 带抗锯齿的 8 位缓冲 → 合成夜空并转存到浮点缓冲 → 辉光 → sRGB 输出。
+  // 辉光和暗部渐变放在浮点里算:8 位会把微弱的光量化成带硬边的色块;
+  // 而这台机器的显卡驱动不支持"浮点 + 抗锯齿",所以场景单独走 8 位抗锯齿。
+  // 老设备画不进浮点缓冲时退回 8 位(辉光周围会有一点色块,但能正常显示)
+  const canRenderFloat = renderer.capabilities.isWebGL2
+    ? (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'))
+    : (renderer.extensions.has('OES_texture_half_float') && renderer.extensions.has('EXT_color_buffer_half_float'));
+  const HDR_TYPE = canRenderFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+  const sceneRT = new THREE.WebGLRenderTarget(bufW(), bufH(), { type: THREE.UnsignedByteType, samples: renderer.capabilities.isWebGL2 ? 4 : 0 });
+  const hdrRT = new THREE.WebGLRenderTarget(bufW(), bufH(), { type: HDR_TYPE });
+  const composer = new THREE.EffectComposer(renderer, hdrRT);
+  const spareRT = composer.renderTarget2;
+  composer.renderTarget2 = sceneRT;
+  composer.readBuffer = sceneRT;
+  spareRT.dispose();
+
+  const POST_VERT = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }';
+  composer.addPass(new THREE.RenderPass(scene, camera));
+
+  // 深蓝夜空:树正后方一团柔光,按场景的 alpha 合成到树的后面;uFade 让它开场时浮现
+  const backdropPass = new THREE.ShaderPass({
+    uniforms: {
+      tDiffuse: { value: null }, uAspect: { value: camera.aspect }, uFade: { value: 0 },
+      uBase: { value: new THREE.Color(0x01030a) }, uGlow: { value: new THREE.Color(0x1a4a9c) }
+    },
+    vertexShader: POST_VERT,
+    fragmentShader: [
+      'uniform sampler2D tDiffuse;',
+      'uniform float uAspect;',
+      'uniform float uFade;',
+      'uniform vec3 uBase;',
+      'uniform vec3 uGlow;',
+      'varying vec2 vUv;',
+      'void main() {',
+      '  vec4 scene = texture2D(tDiffuse, vUv);',
+      '  vec2 p = (vUv - vec2(0.5, 0.47)) * vec2(uAspect, 1.0);',
+      '  float glow = 0.34 * exp(-dot(p, p) / (0.55 * 0.55));',
+      '  gl_FragColor = vec4(scene.rgb + (uBase + uGlow * glow * uFade) * (1.0 - scene.a), 1.0);',
+      '}'
+    ].join('\n')
+  });
+  composer.addPass(backdropPass);
+
+  const bloom = new THREE.UnrealBloomPass(new THREE.Vector2(viewW(), viewH()), 0.7, 0.3, 0.82);
+  // 各级模糊的权重:最模糊的两级几乎关掉,否则亮的东西周围会摊开成一大片灰雾
+  bloom.compositeMaterial.uniforms.bloomFactors.value = [1.0, 0.6, 0.25, 0.06, 0.0];
+  const bloomSetSize = bloom.setSize.bind(bloom);
+  bloom.setSize = (w, h) => {                 // 辉光内部的各级纹理同样用浮点
+    bloomSetSize(w, h);
+    [bloom.renderTargetBright].concat(bloom.renderTargetsHorizontal, bloom.renderTargetsVertical)
+      .forEach(rt => { rt.texture.type = HDR_TYPE; });
+  };
+  composer.addPass(bloom);
+
+  // 输出:裁到 0~1 → sRGB,带一点抖动,消除暗部色带
+  composer.addPass(new THREE.ShaderPass({
+    uniforms: { tDiffuse: { value: null } },
+    vertexShader: POST_VERT,
+    fragmentShader: [
+      'uniform sampler2D tDiffuse;',
+      'varying vec2 vUv;',
+      'vec3 toSRGB(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }',
+      'float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }',
+      'void main() {',
+      '  vec3 c = toSRGB(clamp(texture2D(tDiffuse, vUv).rgb, 0.0, 1.0));',
+      '  c += (hash(gl_FragCoord.xy) - 0.5) / 255.0;',
+      '  gl_FragColor = vec4(c, 1.0);',
+      '}'
+    ].join('\n')
+  }));
+
+  function pointScale() {
+    return renderer.domElement.height / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  }
+  function applyScale() {
+    const k = pointScale();
+    snowFar.uniforms.uScale.value = k;
+    snowNear.uniforms.uScale.value = k;
+    sparks.material.uniforms.uScale.value = k;
+  }
+  applyScale();
+
+  window.addEventListener('resize', () => {
+    camera.aspect = viewW() / viewH();
+    camera.updateProjectionMatrix();
+    renderer.setSize(viewW(), viewH());
+    composer.setSize(bufW(), bufH());
+    backdropPass.uniforms.uAspect.value = camera.aspect;
+    applyScale();
+  });
+
+  // ---------- 流星:挂在相机上,隔一会儿从夜空里划过一颗 ----------
+  const meteor = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: streakTexture(),
+    transparent: true, depthWrite: false, ...ADDITIVE_NO_ALPHA     // 保留深度测试:飞到树后面时被树挡住
+  }));
+  meteor.scale.set(9, 1.0, 1);
+  meteor.visible = false;
+  meteor.renderOrder = -5;
+  camera.add(meteor);
+  const meteorFrom = new THREE.Vector3(), meteorTo = new THREE.Vector3();
+  let meteorT = 1, meteorTick = 3;   // meteorTick:距离下一颗流星还有几秒
+  function launchMeteor() {
+    const dir = Math.random() < 0.5 ? -1 : 1;
+    meteorFrom.set(-dir * rand(18, 24), rand(9, 12), -35);
+    meteorTo.set(dir * rand(5, 10), rand(2, 4), -35);
+    const a = meteorFrom.clone().project(camera), b = meteorTo.clone().project(camera);
+    meteor.material.rotation = Math.atan2(b.y - a.y, b.x - a.x);   // 让尾巴顺着飞行方向
+    meteorT = 0;
+    meteor.visible = true;
+  }
+
+  // ---------- 开场编排 ----------
+  // 每一帧的状态都是"开场进行到第几秒"的函数,所以跳过和重播只需要改起点
+  let introStart = 0.15, introActive = true, prevIntroT = -1;
+  let curtainLifted = false, ornSettled = false, starLit = false, replaying = false;
+  let lightScale = 0;                  // 点光整体亮度:随树生长亮起
+  let seedP = 0, starP = 0, igniteFlash = 0;   // 星星:先是一个小光点 → 绽放
+  let settleT = -1, settleR = 0, settlePhi = 0;   // 跳过开场后,镜头从当前位置平滑落到落点
+  const camOffset = new THREE.Vector3();
+
+  function igniteStar() {
+    starLit = true;
+    burst(star.position.x, star.position.y, star.position.z, 170, 4.2);
+    popFlash(star.position.x, star.position.y, star.position.z, 3.2);
+  }
+
+  // 把镜头放到"离目标点 r 远、俯角 phi"的位置;方位角沿用当前值,自动环绕和用户拖拽都不受影响
+  function placeCamera(r, phi) {
+    camOffset.copy(camera.position).sub(controls.target);
+    camera.position.setFromSphericalCoords(r, phi, Math.atan2(camOffset.x, camOffset.z)).add(controls.target);
+  }
+
+  function updateIntro(dt) {
+    const t = time - introStart;
+    const prev = prevIntroT;
+    prevIntroT = t;
+
+    if (!curtainLifted && t >= 0) {            // 等首帧的着色器编译完,再拉开黑场幕布
+      curtainLifted = true;
+      curtain.classList.add('lifted');
+      setTimeout(() => { if (introActive) skipHint.classList.add('show'); }, 900);
+    }
+
+    // 夜空、雪花、地面光晕浮现
+    const skyP = easeInOutCubic(prog(t, INTRO.sky));
+    backdropPass.uniforms.uFade.value = skyP;
+    snowFar.uniforms.uOpacity.value = snowFar.userData.base * skyP;
+    snowNear.uniforms.uOpacity.value = snowNear.userData.base * skyP;
+    pool.material.opacity = skyP;
+
+    // 镜头:从远处高位推近落定,视野收拢,边推边环绕
+    const camK = easeInOutCubic(prog(t, INTRO.camera));
+    if (camK < 1) {
+      placeCamera(lerp(camStartR, camEndR, camK), lerp(camStartPhi, camEndPhi, camK));
+      camera.fov = lerp(50, 42, camK);
+      camera.updateProjectionMatrix();
+      applyScale();
+    }
+    controls.autoRotateSpeed = lerp(6, 0.7, easeOutCubic(prog(t, INTRO.camera)));
+
+    // 树生长:生长线自下而上扫过,树芯和树干跟着露出来,点光随之亮起
+    const growP = easeInOutCubic(prog(t, INTRO.grow));
+    const growY = lerp(-0.5, TOP_Y + 1.2, growP);
+    growUniform.value = growY;
+    growPlane.constant = growY - 1.15;          // 树芯的切口压在生长线下面,别在树顶露出一个平切的黑盖子
+    lightScale = easeInOutCubic(prog(t, [INTRO.grow[0] + 0.2, INTRO.grow[1] - 0.5]));
+    if (growP > 0 && growP < 1) emitGrowDust(dt, growY - 0.5);
+
+    // 彩球弹出
+    updateOrnaments(t);
+    if (t > INTRO.orn[1] + 1) ornSettled = true;
+
+    // 小彩灯:亮起的那一下先爆一下,再回到正常的呼吸节奏
+    for (let i = 0; i < fairyN; i++) {
+      const since = t - fairyAt[i];
+      fairyOn[i] = since <= 0 ? 0 : (since >= 0.3 ? 1 : easeOutCubic(since / 0.3));
+      fairyPop[i] = since > 0 ? Math.exp(-since * 6) : 0;
+    }
+
+    // 灯带从树底往上点燃
+    const ribbonP = prog(t, INTRO.ribbon);
+    ribbonMat.uniforms.uIgnite.value = ribbonP <= 0 ? 0 : easeInOutCubic(ribbonP) * 1.6;
+
+    // 星星:先是一个小光点,树长到顶后绽放
+    seedP = easeOutCubic(prog(t, INTRO.seed));
+    starP = prog(t, INTRO.star);
+    igniteFlash = t >= INTRO.star[0] ? Math.exp(-(t - INTRO.star[0]) * 5) : 0;
+    if (prev < INTRO.star[0] && t >= INTRO.star[0]) igniteStar();
+
+    document.body.classList.toggle('intro-done', t >= INTRO.title);
+    if (t >= INTRO.end) endIntro();
+  }
+
+  function endIntro() {
+    introActive = false;
+    prevIntroT = -1;
+    curtainLifted = true;
+    curtain.classList.add('lifted');
+    lightScale = 1; seedP = 1; starP = 1; igniteFlash = 0;
+    fairyOn.fill(1); fairyPop.fill(0);
+    growUniform.value = 1e3;
+    growPlane.constant = 1e4;
+    updateOrnaments(1e6);
+    ornSettled = true;
+    ribbonMat.uniforms.uIgnite.value = 1.6;
+    backdropPass.uniforms.uFade.value = 1;
+    snowFar.uniforms.uOpacity.value = snowFar.userData.base;
+    snowNear.uniforms.uOpacity.value = snowNear.userData.base;
+    pool.material.opacity = 1;
+    if (camera.fov !== 42) { camera.fov = 42; camera.updateProjectionMatrix(); applyScale(); }
+    controls.autoRotateSpeed = 0.7;
+    controls.maxDistance = Math.max(40, camDist * 2.2);
+    document.body.classList.add('intro-done');
+    skipHint.classList.remove('show');
+    nextAuto = 1.5;
+    meteorTick = rand(2.5, 5);
+  }
+
+  // 跳过:直接跳到开场的结尾。星星还没绽放的话,就在这一刻绽放
+  function skipIntro() {
+    if (!introActive) return;
+    if (!starLit) igniteStar();
+    // 镜头别硬切:记下现在的位置,随后平滑落到落点
+    camOffset.copy(camera.position).sub(controls.target);
+    settleR = camOffset.length();
+    settlePhi = Math.acos(clamp(camOffset.y / settleR, -1, 1));
+    settleT = 0;
+    endIntro();
+  }
+
+  // 重播:落幕 → 复位 → 重新开场
+  function replayIntro() {
+    if (replaying) return;
+    replaying = true;
+    skipHint.classList.remove('show');
+    document.body.classList.remove('intro-done');
+    curtain.classList.add('fast');
+    curtain.classList.remove('lifted');
+    setTimeout(() => {
+      clearSparks();
+      flash.visible = false;
+      meteor.visible = false;
+      starLit = false;
+      ornSettled = false;
+      curtainLifted = false;
+      prevIntroT = -1;
+      introStart = time;
+      introActive = true;
+      curtain.classList.remove('fast');
+      if (reduceMotion) endIntro();            // 不做运动,只重新淡入终态
+      replaying = false;
+    }, 500);
+  }
+
+  // ---------- 主循环 ----------
+  const clock = new THREE.Clock();
+  let time = 0, nextAuto = 1.5;
+
+  function frame(dt) {
+    time += dt;
+    if (introActive) {
+      updateIntro(dt);
+    } else {
+      if (settleT >= 0) {                      // 跳过开场后镜头平滑落定
+        settleT += dt;
+        const k = easeInOutCubic(clamp(settleT / 0.9, 0, 1));
+        placeCamera(lerp(settleR, camEndR, k), lerp(settlePhi, camEndPhi, k));
+        if (k >= 1) settleT = -1;
+      }
+      if (!ornSettled) { updateOrnaments(1e6); ornSettled = true; }
+    }
+    controls.update();
+
+    ribbonMat.uniforms.uTime.value = time;
+    snowFar.uniforms.uTime.value = time;
+    snowNear.uniforms.uTime.value = time;
+
+    // 星星:缓慢自转 + 呼吸;开场时先是一个小光点,再回弹着绽放
+    const pulse = 0.5 + 0.5 * Math.sin(time * 1.7);
+    const open = easeOutCubic(starP);
+    star.rotation.y = time * 0.5 + (1 - open) * 5;
+    star.scale.setScalar(Math.max(0.0001, easeOutBack(starP)));
+    starMat.emissiveIntensity = 1.1 + pulse * 0.8 + igniteFlash * 2;
+    const glowR = lerp(0.5 + 0.4 * seedP, 2.7 + pulse * 0.5, open) + igniteFlash * 3.2;
+    starGlow.scale.set(glowR, glowR, 1);
+    starGlow.material.opacity = lerp(0.85 * seedP, 0.8 + pulse * 0.2, open) + igniteFlash;
+    starFlare.material.opacity = open * (0.55 + 0.45 * pulse * pulse) + igniteFlash * 0.6;
+    starFlare.material.rotation = Math.sin(time * 0.3) * 0.08;
+
+    // 点光呼吸
+    for (let i = 0; i < twinklers.length; i++) {
+      const l = twinklers[i];
+      l.intensity = l.userData.base * lightScale * (0.82 + 0.18 * Math.sin(time * (0.9 + i * 0.37) + i * 1.7));
+    }
+
+    // 小彩灯明灭
+    for (let i = 0; i < fairyN; i++) {
+      const u = 0.5 + 0.5 * Math.sin(time * fairySpeed[i] + fairyPhase[i]);
+      const b = 1.35 * (fairyMode[i] ? u * u * u * u : 0.5 + 0.5 * u) * fairyOn[i] * (1 + 1.6 * fairyPop[i]);
+      fairy.instanceColor.setXYZ(i, fairyCol[i * 3] * b, fairyCol[i * 3 + 1] * b, fairyCol[i * 3 + 2] * b);
+    }
+    fairy.instanceColor.needsUpdate = true;
+
+    updateSparks(dt);
+
+    if (flash.visible) {                    // 闪光:0.4 秒内放大并淡出
+      flashT += dt;
+      const k = flashT / 0.4;
+      if (k >= 1) flash.visible = false;
+      else {
+        flash.scale.setScalar(flashBase * (0.3 + 0.7 * easeOutCubic(k)));
+        flashMat.opacity = 1 - k * k;
+      }
+    }
+
+    if (!introActive) {
+      // 没人点的时候,树上时不时自己冒一小簇火花
+      nextAuto -= dt;
+      if (nextAuto <= 0) {
+        nextAuto = rand(1.4, 3.0);
+        const p = fairyPts[Math.floor(Math.random() * fairyN)];
+        burst(p.x, p.y, p.z, 26, 1.3);
+      }
+      if (meteor.visible) {
+        meteorT += dt;
+        const k = meteorT / 0.9;
+        if (k >= 1) meteor.visible = false;
+        else {
+          meteor.position.lerpVectors(meteorFrom, meteorTo, k);
+          meteor.material.opacity = Math.sin(k * Math.PI);
+        }
+      } else {
+        meteorTick -= dt;
+        if (meteorTick <= 0) {
+          meteorTick = rand(7, 15);
+          launchMeteor();
+        }
+      }
+    }
+
+    composer.render();
+  }
+  function animate() {
+    requestAnimationFrame(animate);
+    frame(Math.min(clock.getDelta(), 0.05));
+  }
+
+
+  if (reduceMotion) endIntro();                // 直接呈现最终画面,不做镜头运动和生长
+  animate();
+})();
+</script>
+</body>
+</html>
